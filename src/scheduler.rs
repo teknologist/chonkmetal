@@ -164,9 +164,29 @@ impl SchedulerMetrics {
         }
     }
 
+    fn update_live(
+        &self,
+        slots: impl Iterator<Item = LiveSlotMetric>,
+        queued: usize,
+        prefilling: usize,
+    ) {
+        let mut live = self.last_live.lock().unwrap();
+        live.slots.clear();
+        live.slots.extend(slots);
+        live.active_decoding = live.slots.len();
+        live.batch_width = live.active_decoding;
+        live.agg_decode_tps = live.slots.iter().map(|slot| slot.tps).sum();
+        live.queued = queued;
+        live.active_prefilling = prefilling;
+        self.active_decoding.store(live.active_decoding, Ordering::Relaxed);
+        self.active_prefilling.store(prefilling, Ordering::Relaxed);
+        self.queued.store(queued, Ordering::Relaxed);
+    }
+
     pub fn to_json(&self, max_slots: usize) -> Value {
         let last = self.last.lock().unwrap().clone();
         let mut live = self.last_live.lock().unwrap().clone();
+        live.max_slots = max_slots;
         live.l2_files = self.l2_files.load(Ordering::Relaxed);
         let neural = DraftSourceMetrics::from_counts(
             self.mtp_rounds.load(Ordering::Relaxed),
@@ -410,6 +430,15 @@ impl SchedulerHandle {
     }
 }
 
+fn decode_tps(generated: usize, decode_ms: f64) -> f64 {
+    // Prefill produces the first token.
+    if decode_ms > 0.0 && generated > 1 {
+        (generated - 1) as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
+    }
+}
+
 /// Active decoding state for one slot in the continuous batcher.
 struct ActiveLane {
     slot: usize,
@@ -500,6 +529,30 @@ impl ActiveLane {
         self.generated >= self.req.max_tokens || self.check_stop()
     }
 
+    fn prompt_tps(&self) -> f64 {
+        if self.prefill_ms > 0.0 {
+            self.prompt_tokens.saturating_sub(self.cached_tokens) as f64 / (self.prefill_ms / 1000.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn live_slot(&self) -> LiveSlotMetric {
+        LiveSlotMetric {
+            slot: self.slot,
+            phase: "decode".into(),
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            prefill_done: self.prompt_tokens,
+            prefill_tps: self.prompt_tps(),
+            gen_tokens: self.generated,
+            tps: decode_tps(self.generated, self.decode_start.elapsed().as_secs_f64() * 1000.0),
+            mean_accept: self.generated as f64 / self.steps.max(1) as f64,
+            adapter: self.req.adapter_label.clone(),
+            ..Default::default()
+        }
+    }
+
     fn finish_and_send(
         mut self,
         finish_reason: &str,
@@ -509,6 +562,7 @@ impl ActiveLane {
         replay_writer: &ReplayWriter,
     ) {
         let decode_ms = self.decode_start.elapsed().as_secs_f64() * 1000.0;
+        let prompt_tps = self.prompt_tps();
         let (full_text, reasoning_text, tool_calls) = self.stream.finish();
         let reason = if tool_calls.is_some() && finish_reason == "stop" {
             "tool_calls"
@@ -520,16 +574,7 @@ impl ActiveLane {
         } else {
             1.0
         };
-        let dec_tps = if decode_ms > 0.0 && self.generated > 1 {
-            (self.generated - 1) as f64 / (decode_ms / 1000.0)
-        } else {
-            0.0
-        };
-        let prompt_tps = if self.prefill_ms > 0.0 {
-            self.prompt_tokens.saturating_sub(self.cached_tokens) as f64 / (self.prefill_ms / 1000.0)
-        } else {
-            0.0
-        };
+        let dec_tps = decode_tps(self.generated, decode_ms);
         metrics
             .completion_tokens
             .fetch_add(self.generated as u64, Ordering::Relaxed);
@@ -910,6 +955,8 @@ fn run_live_engine_loop(
 
     loop {
         if active.is_empty() && pending.is_empty() {
+            // The final lane can finish on any decode path, before the next blocking receive.
+            metrics.update_live(std::iter::empty(), 0, 0);
             match cmd_rx.blocking_recv() {
                 Some(cmd) => handle_live_cmd(
                     cmd,
@@ -1034,6 +1081,7 @@ fn run_live_engine_loop(
             metrics
                 .prompt_tokens
                 .fetch_add(prompt_len as u64, Ordering::Relaxed);
+            metrics.update_live(std::iter::empty(), pending.len(), 1);
             let t_pf = Instant::now();
 
             let mut cached = 0usize;
@@ -1384,7 +1432,6 @@ fn run_live_engine_loop(
         }
 
         if active.is_empty() {
-            metrics.active_decoding.store(0, Ordering::Relaxed);
             continue;
         }
 
@@ -1407,8 +1454,7 @@ fn run_live_engine_loop(
         for l in &mut active {
             l.peak_lanes = l.peak_lanes.max(cur_b);
         }
-        metrics.active_decoding.store(cur_b, Ordering::Relaxed);
-        metrics.queued.store(pending.len(), Ordering::Relaxed);
+        metrics.update_live(active.iter().map(ActiveLane::live_slot), pending.len(), 0);
 
         let b4_mtp_opt = std::env::var("CHONKMETAL_B4_MTP")
             .ok()
@@ -2862,6 +2908,7 @@ fn handle_live_cmd(
                 return;
             }
             metrics.fork_batches.fetch_add(1, Ordering::Relaxed);
+            metrics.update_live(std::iter::empty(), pending.len(), 1);
             let res = (|| -> Result<(usize, usize)> {
                 let max_context = engine.state.mgr.max_context;
                 if prompt_tokens.len() >= max_context {
@@ -3534,6 +3581,30 @@ pub fn max_blend_slots() -> usize {
 #[cfg(test)]
 mod prefill_tests {
     use super::*;
+
+    #[test]
+    fn live_throughput_sums_decoding_lanes_and_clears_when_idle() {
+        let metrics = SchedulerMetrics::default();
+        let lanes = [(11, 500.0), (6, 250.0), (1, 0.0)];
+        metrics.update_live(
+            lanes.into_iter().map(|(generated, ms)| LiveSlotMetric {
+                tps: decode_tps(generated, ms),
+                ..Default::default()
+            }),
+            1,
+            0,
+        );
+        let live = &metrics.to_json(3)["live"];
+        assert_eq!(live["agg_decode_tps"], 40.0);
+        assert_eq!(live["active_decoding"], 3);
+        assert_eq!(live["queued"], 1);
+
+        metrics.update_live(std::iter::empty(), 0, 0);
+        let idle = &metrics.to_json(3)["live"];
+        assert_eq!(idle["agg_decode_tps"], 0.0);
+        assert_eq!(idle["active_decoding"], 0);
+        assert_eq!(idle["slots"], json!([]));
+    }
 
     #[tokio::test]
     async fn dropping_chat_body_stops_before_the_next_chunk() {
